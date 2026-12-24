@@ -53,7 +53,13 @@ modules:
 The raw manifests and Helm chart enable this managed contract by default and
 retain the `dayuhub/edgemesh-agent:v1.1` image default. When rolling out changes
 from this branch, build and select a matching image and configure the reachable
-API endpoint before installation:
+API endpoint before installation.
+
+**Upgrading from a single DaemonSet requires a maintenance window.** Wait for the old agent Pods to
+exit before starting their replacements to avoid host port conflicts. Follow the
+[migration and verification steps](docs/managed-runtime.md#agent-placement-and-upgrades).
+
+For a fresh installation, use the local chart.
 
 ```sh
 helm upgrade --install edgemesh ./build/helm/edgemesh \
@@ -61,9 +67,14 @@ helm upgrade --install edgemesh ./build/helm/edgemesh \
 ```
 
 For a private registry, also override
-`agent.modules.edgeProxy.managedRuntime.image` or the image in
+`agent.modules.edgeProxy.managedRuntime.image` or both images in
 `build/agent/resources/05-daemonset.yaml`; the gate and filter mode do not need
 to be edited.
+
+Dayu cloud nodes (label `node-role.kubernetes.io/control-plane` or `node-role.kubernetes.io/master`)
+use `edgemesh-agent-cloud` with a limit of 4 CPUs. All other eligible nodes use `edgemesh-agent-edge`
+with a limit of 1 CPU. Configure `agent.cloudCpuLimit` and `agent.resources.limits.cpu` independently
+in Helm, or edit `resources.limits.cpu` in each document of `05-daemonset.yaml`.
 
 The gate adds exact routing only for ClusterIP Services labelled
 `dayu.io/mesh-managed=true`; unlabelled Services retain legacy proxy behavior.
@@ -134,7 +145,7 @@ kubectl delete -f build/agent/resources/
 
 clone repository
 ```bash
-git clone --branch v1.1 https://github.com/dayu-autostreamer/dayu-edgemesh
+git clone https://github.com/dayu-autostreamer/dayu-edgemesh
 ```
 
 set meta information of building

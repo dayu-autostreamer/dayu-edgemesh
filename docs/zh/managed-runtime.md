@@ -62,7 +62,9 @@ handler 不执行文件 I/O，数据面不访问 API。PENDING 在安装 portal 
 只有 portal 和负载均衡注册成功才进入 APPLIED。REMOVING 先关闭路由，精确 portal/socket 清除后进入 REMOVED。
 最终删除清理旧 endpoint 状态，同端口替换保留共享 endpoint 缓存。安装/拆除失败继续进入既有的限频协调循环。
 
-协调还检查内核中 EdgeMesh 自有五条 NAT/filter 链，按当前 portal 删除内存里已经没有的孤儿规则、
+协调仍读取 NAT 和 filter 两张表。先按表名和 `-A` 后的完整链名筛选，仅对 EdgeMesh 自有的五条链解析参数。
+指向这些链的跳转规则仍归其来源链所有。自有链解析失败时，保留待处理变更并重试。
+协调按当前 portal 删除内存里已经没有的孤儿规则、
 复用名称/NodePort 下指向旧代理端口的规则。先完成基础链与孤儿规则协调，再消费新 Service 变更和报告 APPLIED；
 初始化、读取或清理失败时保留待处理变更，由原协调循环重试。保留活跃规则和新对象端口占用，不清空主机规则或其他组件的链。
 
@@ -144,6 +146,26 @@ target node、本地序列号和 source 状态。两个 resourceVersion 可直�
 匹配时返回 `200`。调用方仍必须逐一比较身份字段，不能把其他 revision 或 Pod
 UID 的 `200` 当作本版本的激活确认。
 
+## Agent 放置与升级
+
+`build/agent/resources/05-daemonset.yaml` 和 Helm 均使用两个 DaemonSet。带有
+`node-role.kubernetes.io/control-plane` 或 `node-role.kubernetes.io/master` 标签的节点由
+`edgemesh-agent-cloud` 管理，CPU 上限默认 4 核。其余符合条件的节点（包括普通 worker）
+由 `edgemesh-agent-edge` 管理，默认 1 核。双标签节点只匹配 cloud。节点放置不改变 Agent 的运行模式判断。
+
+原生清单分别设置两个文档中的 `resources.limits.cpu`。Helm 使用 `agent.cloudCpuLimit` 和
+`agent.resources.limits.cpu`。两组默认均请求 500m CPU 和 128Mi 内存，内存上限 256Mi。
+仅 cloud Agent 额外容忍上述两个角色键的 `NoSchedule` 污点。原有节点选择、亲和性和自定义容忍配置仍然生效。
+
+两组都按 `kubernetes.io/hostname` 设置 Pod 强制反亲和性，目标节点的这个标签须存在且各不相同。
+切换角色或升级时，同一命名空间内带 `kubeedge=edgemesh-agent` 标签的旧 Pod 会阻止新 Agent
+调度到同一主机。仅应用新清单不会移除旧 DaemonSet，新 Pod 可能一直处于 Pending。
+
+旧版单 DaemonSet 会占用相同的宿主机端口。首次迁移或回退前先安排维护窗口，保存现有配置和 PSK。
+仅移除被替换的 Agent DaemonSet（旧版为 `<release>-agent`，原生清单为 `edgemesh-agent`），
+等待其 Pod 完全退出，再安装目标版本。切换期间代理会中断。用
+`kubectl get pods -n kubeedge -l kubeedge=edgemesh-agent -o wide` 确认每个目标节点恰有一个 Ready Agent。
+
 ## 启用与回滚
 
 配置真实 API 并编译发布匹配的 agent 镜像后再部署；仓库修改不会更新已存在的 v1.1 镜像。
@@ -155,11 +177,13 @@ DNS 和真实 Service 请求；缓存同步成功不能替代端到端验证。
 
 ## 回归验证
 
-使用兼容当前 vendored 依赖的 Go 1.20，在 Linux 执行：
+使用 Go 1.20 在 Linux 执行以下测试。安装 Helm 3 后，配置测试还会渲染默认和自定义的调度约束。
 
 ```sh
+go test -mod=vendor ./build/agent/resources
 go test -mod=vendor ./pkg/clients ./pkg/dns ./pkg/meshstate ./pkg/proxy ./pkg/loadbalancer ./pkg/tunnel
 go test -mod=vendor k8s.io/kubernetes/pkg/proxy/userspace
+go test -mod=vendor -run '^$' -bench BenchmarkReconcilePortalRules -benchmem k8s.io/kubernetes/pkg/proxy/userspace
 ```
 
 测试使用假 API/iptables、本地 socket 和内存 stream，覆盖失联与删除、APPLIED 路由重新 LIST、旧 UID、

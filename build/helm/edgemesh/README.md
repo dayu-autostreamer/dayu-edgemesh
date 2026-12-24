@@ -4,13 +4,36 @@ Visit https://edgemesh.netlify.app/reference/config-items.html#helm-configuratio
 
 访问 https://edgemesh.netlify.app/zh/reference/config-items.html#helm-配置 以了解更多的配置信息。
 
+## Agent CPU limits and upgrade
+
+Run the examples from the repository root. A release named `edgemesh` creates two DaemonSets.
+
+| DaemonSet | Eligible nodes | CPU limit | Helm value |
+|---|---|---|---|
+| `edgemesh-agent-cloud` | `node-role.kubernetes.io/control-plane` or `node-role.kubernetes.io/master` present | 4 | `agent.cloudCpuLimit` |
+| `edgemesh-agent-edge` | Neither label present | 1 | `agent.resources.limits.cpu` |
+
+Both use `agent.resources.requests` and `agent.resources.limits.memory`. Each role intersects with
+`agent.nodeSelector` and every alternative of the configured required node affinity. Both roles keep
+custom affinity and tolerations. Only cloud adds `NoSchedule` tolerations for the two control-plane
+role keys. The agents use Pod anti-affinity within their namespace to avoid sharing a host with an
+existing agent. Check that target nodes have distinct `kubernetes.io/hostname` labels.
+
+For example, override only the CPU limits with
+`--set agent.cloudCpuLimit=3,agent.resources.limits.cpu=750m`.
+
+**Migration from a single DaemonSet requires a maintenance window.** Wait for the old
+`<release>-agent` Pods to exit before upgrading. Preserve existing values, including the PSK,
+relay nodes and API settings. If reusing old values, set `agent.cloudCpuLimit=4` explicitly.
+Verify one Ready agent per eligible node using `kubectl get pods -n kubeedge -l kubeedge=edgemesh-agent -o wide`.
+
 ## Install
 
 ```
 helm install edgemesh --namespace kubeedge \
 --set agent.psk=<your psk string> \
 --set agent.relayNodes[0].nodeName=<your node name>,agent.relayNodes[0].advertiseAddress=<your advertise address list> \
-https://raw.githubusercontent.com/kubeedge/edgemesh/main/build/helm/edgemesh.tgz
+./build/helm/edgemesh.tgz
 ```
 
 **Install examples:**
@@ -22,7 +45,7 @@ Start with a relay node:
 helm install edgemesh --namespace kubeedge \
 --set agent.psk=<your psk string> \
 --set agent.relayNodes[0].nodeName=k8s-master,agent.relayNodes[0].advertiseAddress="{1.1.1.1}" \
-https://raw.githubusercontent.com/kubeedge/edgemesh/main/build/helm/edgemesh.tgz
+./build/helm/edgemesh.tgz
 ```
 
 Start with two relay nodes:
@@ -31,7 +54,7 @@ helm install edgemesh --namespace kubeedge \
 --set agent.psk=<your psk string> \
 --set agent.relayNodes[0].nodeName=k8s-master,agent.relayNodes[0].advertiseAddress="{1.1.1.1}" \
 --set agent.relayNodes[1].nodeName=ke-edge1,agent.relayNodes[1].advertiseAddress="{2.2.2.2,3.3.3.3}" \
-https://raw.githubusercontent.com/kubeedge/edgemesh/main/build/helm/edgemesh.tgz
+./build/helm/edgemesh.tgz
 ```
 
 ## Uninstall

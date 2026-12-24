@@ -1,30 +1,72 @@
+{{- $controlPlane := "node-role.kubernetes.io/control-plane" -}}
+{{- $master := "node-role.kubernetes.io/master" -}}
+{{- $cloud := list (list (dict "key" $controlPlane "operator" "Exists")) (list (dict "key" $master "operator" "Exists")) -}}
+{{- $edge := list (list (dict "key" $controlPlane "operator" "DoesNotExist") (dict "key" $master "operator" "DoesNotExist")) -}}
+{{- /* A node may still be running the previous DaemonSet's host-network agent. */}}
+{{- $affinity := deepCopy (.Values.affinity | default dict) }}
+{{- $anti := $affinity.podAntiAffinity | default dict }}
+{{- $agent := dict "matchLabels" (dict "kubeedge" "edgemesh-agent") }}
+{{- $exclude := dict "labelSelector" $agent "topologyKey" "kubernetes.io/hostname" }}
+{{- $_ := set $anti "requiredDuringSchedulingIgnoredDuringExecution" (prepend ($anti.requiredDuringSchedulingIgnoredDuringExecution | default list) $exclude) }}
+{{- $_ := set $affinity "podAntiAffinity" $anti }}
+{{- range $role, $rules := dict "cloud" $cloud "edge" $edge }}
+{{- with $ }}
+{{- /* Required terms are ORed. Intersect each user term with each role alternative. */}}
+{{- $placement := deepCopy $affinity }}
+{{- $node := $placement.nodeAffinity | default dict }}
+{{- $required := $node.requiredDuringSchedulingIgnoredDuringExecution }}
+{{- $terms := list }}
+{{- range $rule := $rules }}
+  {{- if ne $required nil }}
+    {{- range $term := $required.nodeSelectorTerms }}
+      {{- if or $term.matchExpressions $term.matchFields }}
+        {{- $expressions := concat ($term.matchExpressions | default list) $rule }}
+        {{- $terms = append $terms (merge (dict "matchExpressions" $expressions) $term) }}
+      {{- end }}
+    {{- end }}
+  {{- else }}
+    {{- $terms = append $terms (dict "matchExpressions" $rule) }}
+  {{- end }}
+{{- end }}
+{{- if $terms }}
+  {{- $_ := set $node "requiredDuringSchedulingIgnoredDuringExecution" (dict "nodeSelectorTerms" $terms) }}
+{{- end }}
+{{- $_ := set $placement "nodeAffinity" $node }}
+{{- $tolerations := .Values.tolerations | default list }}
+{{- if eq $role "cloud" }}
+  {{- range $key := list $controlPlane $master }}
+    {{- $tolerations = append $tolerations (dict "key" $key "operator" "Exists" "effect" "NoSchedule") }}
+  {{- end }}
+{{- end }}
+---
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
-  name: {{ .Release.Name }}-agent
+  name: {{ .Release.Name }}-agent-{{ $role }}
   namespace: {{ .Release.Namespace }}
   labels:
     k8s-app: kubeedge
     kubeedge: edgemesh-agent
+    edgemesh.kubeedge.io/role: {{ $role }}
 spec:
   selector:
     matchLabels:
       k8s-app: kubeedge
       kubeedge: edgemesh-agent
+      edgemesh.kubeedge.io/role: {{ $role }}
   template:
     metadata:
       labels:
         k8s-app: kubeedge
         kubeedge: edgemesh-agent
+        edgemesh.kubeedge.io/role: {{ $role }}
     spec:
       hostNetwork: true
       {{- with .Values.nodeSelector }}
       nodeSelector: {{ toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
-      affinity: {{ toYaml . | nindent 8 }}
-      {{- end }}
-      {{- with .Values.tolerations }}
+      affinity: {{ toYaml $placement | nindent 8 }}
+      {{- with $tolerations | uniq }}
       tolerations: {{ toYaml . | nindent 8 }}
       {{- end }}
       containers:
@@ -43,7 +85,7 @@ spec:
                   fieldPath: metadata.namespace
           resources:
             limits:
-              cpu: {{ .Values.resources.limits.cpu }}
+              cpu: {{ ternary .Values.cloudCpuLimit .Values.resources.limits.cpu (eq $role "cloud") | required (printf "missing %s CPU limit" $role) | quote }}
               memory: {{ .Values.resources.limits.memory }}
             requests:
               cpu: {{ .Values.resources.requests.cpu }}
@@ -83,3 +125,5 @@ spec:
             secretName: {{ .Values.metaServerSecret }}
             defaultMode: 420
         {{- end }}
+{{- end }}
+{{- end }}

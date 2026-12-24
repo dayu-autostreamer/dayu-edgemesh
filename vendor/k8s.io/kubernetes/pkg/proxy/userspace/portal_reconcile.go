@@ -90,23 +90,35 @@ func (proxier *Proxier) cleanupOrphanedRules() error {
 		if err := proxier.iptables.SaveInto(table, &dump); err != nil {
 			return err
 		}
-		for _, line := range strings.Split(dump.String(), "\n") {
-			if !strings.HasPrefix(line, "-A ") {
+		for rules := dump.Bytes(); len(rules) > 0; {
+			var line []byte
+			line, rules, _ = bytes.Cut(rules, []byte("\n"))
+			if !bytes.HasPrefix(line, []byte("-A ")) && !bytes.HasPrefix(line, []byte("-A\t")) {
 				continue
 			}
-			args, err := shlex.Split(line)
+			// Match the chain in this table before tokenizing its arguments.
+			// Accept the same quoted names as the original rule parser.
+			rule := bytes.TrimLeft(line[3:], " \t")
+			end := bytes.IndexAny(rule, " \t")
+			if end < 0 {
+				continue
+			}
+			chain := rule[:end]
+			if len(chain) > 1 && (chain[0] == '"' || chain[0] == '\'') && chain[len(chain)-1] == chain[0] {
+				chain = chain[1 : len(chain)-1]
+			}
+			expected, owned := wanted[table][iptables.Chain(chain)]
+			if !owned {
+				continue
+			}
+			args, err := shlex.Split(string(rule[end:]))
 			if err != nil {
 				return fmt.Errorf("parse %s rules: %w", table, err)
 			}
-			if len(args) < 3 {
+			if len(args) == 0 || expected[portalRuleKey(args)] {
 				continue
 			}
-			chain := iptables.Chain(args[1])
-			expected, owned := wanted[table][chain]
-			if !owned || expected[portalRuleKey(args[2:])] {
-				continue
-			}
-			if err := proxier.iptables.DeleteRule(table, chain, args[2:]...); err != nil {
+			if err := proxier.iptables.DeleteRule(table, iptables.Chain(chain), args...); err != nil {
 				return err
 			}
 		}

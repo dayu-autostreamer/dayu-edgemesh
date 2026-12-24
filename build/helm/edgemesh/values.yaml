@@ -3,6 +3,8 @@ agent:
   affinity: {}
   nodeSelector: {}
   tolerations: []
+  # Only the CPU limit differs on control-plane and master nodes.
+  cloudCpuLimit: 4
   resources:
     limits:
       cpu: 1

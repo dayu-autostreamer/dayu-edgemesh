@@ -14,12 +14,14 @@
 
 ## 前置准备
 
-- **步骤1**: 去除 K8s master 节点的污点
+- **步骤1**: 核对节点标签和污点
 
 ```shell
-$ kubectl taint nodes --all node-role.kubernetes.io/master-
+$ kubectl get nodes -o 'custom-columns=NAME:.metadata.name,LABELS:.metadata.labels,TAINTS:.spec.taints'
 ```
-如果 K8s master 节点上没有部署需要被代理的应用，上面的步骤也可以不执行。
+
+确认目标节点的 hostname 标签存在且各不相同，供 Agent 反亲和性使用。cloud Agent 已容忍
+control-plane 和 master 的标准 `NoSchedule` 污点。其他必要的容忍配置应加在 Agent 上，无需移除集群污点。
 
 - **步骤2**: 给 Kubernetes API 服务添加过滤标签
 
@@ -37,28 +39,21 @@ $ kubectl label services kubernetes service.edgemesh.kubeedge.io/service-proxy-n
 
 我们提供了两种方式安装 EdgeMesh，你可以根据自己的情况二选一去部署 EdgeMesh。
 
+从单 DaemonSet 升级时，先按 [Agent 放置与升级](../managed-runtime.md#agent-放置与升级) 完成切换准备。
+cloud 和 edge 的 CPU 上限默认分别为 4 核和 1 核。确认每个目标节点只有一个就绪的 Agent。
+
 ### Helm 安装
 
 - **步骤1**: 安装 Charts
 
-确保你已经安装了 Helm 3，然后参考：[Helm 部署 EdgeMesh 指南](https://github.com/kubeedge/edgemesh/blob/main/build/helm/edgemesh/README.md)
+确保你已经安装了 Helm 3，然后参考：[Helm 部署 EdgeMesh 指南](https://github.com/dayu-autostreamer/dayu-edgemesh/blob/main/build/helm/edgemesh/README.md)
 
 - **步骤2**: 检验部署结果
 
 ```shell
-$ helm ls -A
-NAME            NAMESPACE       REVISION        UPDATED                                 STATUS          CHART           APP VERSION
-edgemesh        kubeedge        1               2022-09-18 12:21:47.097801805 +0800 CST deployed        edgemesh-0.1.0  latest
-
-$ kubectl get all -n kubeedge -o wide
-NAME                       READY   STATUS    RESTARTS   AGE   IP              NODE         NOMINATED NODE   READINESS GATES
-pod/edgemesh-agent-7gf7g   1/1     Running   0          39s   192.168.0.71    k8s-node1    <none>           <none>
-pod/edgemesh-agent-fwf86   1/1     Running   0          39s   192.168.0.229   k8s-master   <none>           <none>
-pod/edgemesh-agent-twm6m   1/1     Running   0          39s   192.168.5.121   ke-edge2     <none>           <none>
-pod/edgemesh-agent-xwxlp   1/1     Running   0          39s   192.168.5.187   ke-edge1     <none>           <none>
-
-NAME                            DESIRED   CURRENT   READY   UP-TO-DATE   AVAILABLE   NODE SELECTOR   AGE   CONTAINERS       IMAGES                           SELECTOR
-daemonset.apps/edgemesh-agent   4         4         4       4            4           <none>          39s   edgemesh-agent   kubeedge/edgemesh-agent:latest   k8s-app=kubeedge,kubeedge=edgemesh-agent
+$ helm ls -n kubeedge
+$ kubectl get daemonsets -n kubeedge -l kubeedge=edgemesh-agent
+$ kubectl get pods -n kubeedge -l kubeedge=edgemesh-agent -o wide
 ```
 
 ### 手动安装
@@ -66,8 +61,8 @@ daemonset.apps/edgemesh-agent   4         4         4       4            4      
 - **步骤1**: 获取 EdgeMesh
 
 ```shell
-$ git clone https://github.com/kubeedge/edgemesh.git
-$ cd edgemesh
+$ git clone https://github.com/dayu-autostreamer/dayu-edgemesh.git
+$ cd dayu-edgemesh
 ```
 
 - **步骤2**: 安装 CRDs
@@ -88,7 +83,8 @@ clusterrole.rbac.authorization.k8s.io/edgemesh-agent created
 clusterrolebinding.rbac.authorization.k8s.io/edgemesh-agent created
 configmap/edgemesh-agent-cfg created
 configmap/edgemesh-agent-psk created
-daemonset.apps/edgemesh-agent created
+daemonset.apps/edgemesh-agent-edge created
+daemonset.apps/edgemesh-agent-cloud created
 ```
 
 ::: tip
@@ -98,13 +94,6 @@ daemonset.apps/edgemesh-agent created
 - **步骤4**: 检验部署结果
 
 ```shell
-$ kubectl get all -n kubeedge -o wide
-NAME                       READY   STATUS    RESTARTS   AGE   IP              NODE         NOMINATED NODE   READINESS GATES
-pod/edgemesh-agent-7gf7g   1/1     Running   0          39s   192.168.0.71    k8s-node1    <none>           <none>
-pod/edgemesh-agent-fwf86   1/1     Running   0          39s   192.168.0.229   k8s-master   <none>           <none>
-pod/edgemesh-agent-twm6m   1/1     Running   0          39s   192.168.5.121   ke-edge2     <none>           <none>
-pod/edgemesh-agent-xwxlp   1/1     Running   0          39s   192.168.5.187   ke-edge1     <none>           <none>
-
-NAME                            DESIRED   CURRENT   READY   UP-TO-DATE   AVAILABLE   NODE SELECTOR   AGE   CONTAINERS       IMAGES                           SELECTOR
-daemonset.apps/edgemesh-agent   4         4         4       4            4           <none>          39s   edgemesh-agent   kubeedge/edgemesh-agent:latest   k8s-app=kubeedge,kubeedge=edgemesh-agent
+$ kubectl get daemonsets -n kubeedge -l kubeedge=edgemesh-agent
+$ kubectl get pods -n kubeedge -l kubeedge=edgemesh-agent -o wide
 ```

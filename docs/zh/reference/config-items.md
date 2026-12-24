@@ -17,6 +17,8 @@ EdgeMesh 的 Helm Chart 配置放在 build/helm/edgemesh 目录下。
 | kubeAPIConfig    | object | --set agent.kubeAPIConfig.master=https://1.1.1.1:6443 | 与 configmap 的 kubeAPIConfig 含义相同 |
 | commonConfig     | object | --set agent.commonConfig.bridgeDeviceIP=169.254.96.16 | 与 configmap 的 commonConfig 含义相同  |
 | modules          | object | --set agent.modules.edgeProxy.socks5Proxy.enable=true | 与 configmap 的 modules 含义相同       |
+| agent.cloudCpuLimit | quantity | --set agent.cloudCpuLimit=4 | 带 control-plane 或 master 标签的节点，CPU 上限默认 4 核 |
+| agent.resources.limits.cpu | quantity | --set agent.resources.limits.cpu=1 | 其余节点的 CPU 上限，默认 1 核 |
 | agent.modules.edgeProxy.managedRuntime | object | --set agent.modules.edgeProxy.managedRuntime.enable=false | Dayu RuntimeService 链路默认开启；仅回滚时设为 false |
 | agent.modules.edgeProxy.managedRuntime.image | string | --set-string agent.modules.edgeProxy.managedRuntime.image=repo/edgemesh-agent:v1.1 | 同 revision agent 镜像，默认 dayuhub/edgemesh-agent:v1.1 |
 

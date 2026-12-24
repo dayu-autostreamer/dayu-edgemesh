@@ -74,7 +74,9 @@ follows removal of that incarnation's portal/socket. Final deletion also removes
 same-port replacement retains the shared endpoint cache. Failed setup/teardown retries in the existing bounded sync
 loop against the latest desired UID.
 
-That loop also compares actual NAT/filter rules in the five EdgeMesh userspace chains with active portals. It removes
+The loop still reads both NAT and filter tables. It checks the table and the exact source chain after `-A`
+before tokenizing arguments for the five EdgeMesh chains. A jump to a managed chain does not confer ownership.
+A parse error in an owned chain keeps the pending updates for retry. The loop removes
 orphan rules even if the in-memory entry is gone, including old proxy targets under a reused Service name or NodePort.
 Foundation chains and orphan rules are reconciled before consuming new Service changes or reporting APPLIED. Failed
 initialization, observation or cleanup retains the pending changes for the normal retry loop. Active rules, replacement
@@ -188,6 +190,29 @@ exactly `APPLIED` with a synced source, and `200` only for the exact applied
 incarnation. Callers must compare every identity field; a `200` for a different
 revision or Pod UID is not an activation acknowledgement.
 
+## Agent placement and upgrades
+
+The raw `build/agent/resources/05-daemonset.yaml` and Helm chart split eligible nodes by label presence.
+`edgemesh-agent-cloud` selects `node-role.kubernetes.io/control-plane` or `node-role.kubernetes.io/master`,
+including nodes with both labels. `edgemesh-agent-edge` selects every other eligible node, including workers.
+Placement does not alter the agent's runtime mode detection.
+
+Set `resources.limits.cpu` in each raw document or use `agent.cloudCpuLimit` (4) and
+`agent.resources.limits.cpu` (1) in Helm. Both request 500m CPU and 128Mi memory by default
+and limit memory to 256Mi. Only the cloud agent adds tolerations for the two role keys with effect
+`NoSchedule`. Existing node selectors, affinity and custom tolerations still apply.
+
+Both DaemonSets use required Pod anti-affinity on `kubernetes.io/hostname`. Each target node needs
+a distinct value. During a role change or upgrade, an agent labelled `kubeedge=edgemesh-agent` in
+the same namespace blocks scheduling its replacement on that host. Applying new manifests alone
+leaves the old DaemonSet running and can leave the new Pods Pending.
+
+**Schedule a maintenance window for the first migration or rollback.** The agents share host ports.
+Save the current settings and PSK, remove only the outgoing agent DaemonSet(s) and wait for their Pods to
+exit before installing the target manifests. The old name is `edgemesh-agent` or `<release>-agent` in Helm.
+Proxying is interrupted during the handover. Check for exactly one Ready agent per eligible node with
+`kubectl get pods -n kubeedge -l kubeedge=edgemesh-agent -o wide`.
+
 ## Enablement and rollback
 
 Configure the reachable authoritative API and build/publish a matching agent image before rollout; repository edits do
@@ -200,11 +225,13 @@ revision in place: create and activate a new revision, publish it, then retire t
 
 ## Regression tests
 
-Use the repository's Go 1.20-compatible vendored dependencies on Linux:
+Use Go 1.20 on Linux. With Helm 3 on PATH the configuration tests also render default and custom placement rules.
 
 ```sh
+go test -mod=vendor ./build/agent/resources
 go test -mod=vendor ./pkg/clients ./pkg/dns ./pkg/meshstate ./pkg/proxy ./pkg/loadbalancer ./pkg/tunnel
 go test -mod=vendor k8s.io/kubernetes/pkg/proxy/userspace
+go test -mod=vendor -run '^$' -bench BenchmarkReconcilePortalRules -benchmem k8s.io/kubernetes/pkg/proxy/userspace
 ```
 
 The tests use fake API watches/iptables, local sockets and in-memory streams. They cover API failure versus confirmed

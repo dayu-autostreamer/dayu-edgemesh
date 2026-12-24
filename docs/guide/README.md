@@ -14,12 +14,15 @@
 
 ## Prerequisites
 
-- **Step 1**: Remove the taint of the K8s master nodes
+- **Step 1**: Check node labels and taints
 
 ```shell
-$ kubectl taint nodes --all node-role.kubernetes.io/master-
+$ kubectl get nodes -o 'custom-columns=NAME:.metadata.name,LABELS:.metadata.labels,TAINTS:.spec.taints'
 ```
-If the application that needs to be proxied is not deployed on the K8s master nodes, the above steps can be omitted.
+
+Each target node needs a distinct hostname label for agent anti-affinity. The cloud agent tolerates
+the standard control-plane and master `NoSchedule` taints. Configure any other necessary tolerations
+on the agent without changing cluster taints.
 
 - **Step 2**: Add filter labels to Kubernetes API services
 
@@ -37,28 +40,22 @@ Please refer to the documentation [Edge Kube-API Endpoint](../guide/edge-kube-ap
 
 We provide two ways to install EdgeMesh, you can choose one to deploy EdgeMesh according to your own situation.
 
+For an existing single DaemonSet, read [Agent placement and upgrades](../managed-runtime.md#agent-placement-and-upgrades)
+before switching. The cloud and edge CPU limits default to 4 and 1 respectively.
+Verify exactly one Ready agent on each eligible node.
+
 ### Helm Install
 
 - **Step 1**: Install Charts
 
-Make sure you have installed Helm 3, then refer to: [Helm Deployment EdgeMesh Guide](https://github.com/kubeedge/edgemesh/blob/main/build/helm/edgemesh/README.md)
+Make sure you have installed Helm 3, then refer to: [Helm Deployment EdgeMesh Guide](https://github.com/dayu-autostreamer/dayu-edgemesh/blob/main/build/helm/edgemesh/README.md)
 
 - **Step 2**: Check it out
 
 ```shell
-$ helm ls -A
-NAME            NAMESPACE       REVISION        UPDATED                                 STATUS          CHART           APP VERSION
-edgemesh        kubeedge        1               2022-09-18 12:21:47.097801805 +0800 CST deployed        edgemesh-0.1.0  latest
-
-$ kubectl get all -n kubeedge -o wide
-NAME                       READY   STATUS    RESTARTS   AGE   IP              NODE         NOMINATED NODE   READINESS GATES
-pod/edgemesh-agent-7gf7g   1/1     Running   0          39s   192.168.0.71    k8s-node1    <none>           <none>
-pod/edgemesh-agent-fwf86   1/1     Running   0          39s   192.168.0.229   k8s-master   <none>           <none>
-pod/edgemesh-agent-twm6m   1/1     Running   0          39s   192.168.5.121   ke-edge2     <none>           <none>
-pod/edgemesh-agent-xwxlp   1/1     Running   0          39s   192.168.5.187   ke-edge1     <none>           <none>
-
-NAME                            DESIRED   CURRENT   READY   UP-TO-DATE   AVAILABLE   NODE SELECTOR   AGE   CONTAINERS       IMAGES                           SELECTOR
-daemonset.apps/edgemesh-agent   4         4         4       4            4           <none>          39s   edgemesh-agent   kubeedge/edgemesh-agent:latest   k8s-app=kubeedge,kubeedge=edgemesh-agent
+$ helm ls -n kubeedge
+$ kubectl get daemonsets -n kubeedge -l kubeedge=edgemesh-agent
+$ kubectl get pods -n kubeedge -l kubeedge=edgemesh-agent -o wide
 ```
 
 ### Manual Install
@@ -66,8 +63,8 @@ daemonset.apps/edgemesh-agent   4         4         4       4            4      
 - **Step 1**: Download EdgeMesh
 
 ```shell
-$ git clone https://github.com/kubeedge/edgemesh.git
-$ cd edgemesh
+$ git clone https://github.com/dayu-autostreamer/dayu-edgemesh.git
+$ cd dayu-edgemesh
 ```
 
 - **Step 2**: Create CRDs
@@ -88,7 +85,8 @@ clusterrole.rbac.authorization.k8s.io/edgemesh-agent created
 clusterrolebinding.rbac.authorization.k8s.io/edgemesh-agent created
 configmap/edgemesh-agent-cfg created
 configmap/edgemesh-agent-psk created
-daemonset.apps/edgemesh-agent created
+daemonset.apps/edgemesh-agent-edge created
+daemonset.apps/edgemesh-agent-cloud created
 ```
 
 ::: tip
@@ -98,13 +96,6 @@ Please set the relayNodes in build/agent/resources/04-configmap.yaml according t
 - **Step 4**: Check it out
 
 ```shell
-$ kubectl get all -n kubeedge -o wide
-NAME                       READY   STATUS    RESTARTS   AGE   IP              NODE         NOMINATED NODE   READINESS GATES
-pod/edgemesh-agent-7gf7g   1/1     Running   0          39s   192.168.0.71    k8s-node1    <none>           <none>
-pod/edgemesh-agent-fwf86   1/1     Running   0          39s   192.168.0.229   k8s-master   <none>           <none>
-pod/edgemesh-agent-twm6m   1/1     Running   0          39s   192.168.5.121   ke-edge2     <none>           <none>
-pod/edgemesh-agent-xwxlp   1/1     Running   0          39s   192.168.5.187   ke-edge1     <none>           <none>
-
-NAME                            DESIRED   CURRENT   READY   UP-TO-DATE   AVAILABLE   NODE SELECTOR   AGE   CONTAINERS       IMAGES                           SELECTOR
-daemonset.apps/edgemesh-agent   4         4         4       4            4           <none>          39s   edgemesh-agent   kubeedge/edgemesh-agent:latest   k8s-app=kubeedge,kubeedge=edgemesh-agent
+$ kubectl get daemonsets -n kubeedge -l kubeedge=edgemesh-agent
+$ kubectl get pods -n kubeedge -l kubeedge=edgemesh-agent -o wide
 ```
