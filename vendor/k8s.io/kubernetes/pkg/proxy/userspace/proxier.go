@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	libcontaineruserns "github.com/opencontainers/runc/libcontainer/userns"
@@ -74,6 +75,7 @@ type ServiceInfo struct {
 	serviceUID          types.UID
 	managed             bool
 	teardownPending     bool
+	teardownRetry       retryDeadline
 	portalClosed        bool
 	socketClosed        bool
 	proxyPortReleased   bool
@@ -137,6 +139,20 @@ type serviceChange struct {
 	previous *v1.Service
 }
 
+// A failed port is independent of the informer change stream. Only keep the
+// binding identity and deadline here. The next attempt reads desiredServices.
+type serviceRetry struct {
+	uid            types.UID
+	port, nodePort int32
+	protocol       v1.Protocol
+	retryDeadline
+}
+
+type retryDeadline struct {
+	delay time.Duration
+	at    time.Time
+}
+
 type serviceChangeEntry struct {
 	name   types.NamespacedName
 	change *serviceChange
@@ -153,6 +169,7 @@ type ServiceRemovedFunc func(service proxy.ServicePortName, serviceUID types.UID
 // Interface for async runner; abstracted for testing
 type asyncRunnerInterface interface {
 	Run()
+	RetryAfter(time.Duration)
 	Loop(<-chan struct{})
 }
 
@@ -165,8 +182,13 @@ type Proxier struct {
 	config.NoopNodeHandler
 
 	loadBalancer     LoadBalancer
-	mu               sync.Mutex // protects serviceMap
+	mu               sync.Mutex // serializes reconciliation, serviceMap and retries
 	serviceMap       map[proxy.ServicePortName]*ServiceInfo
+	serviceRetries   map[proxy.ServicePortName]serviceRetry
+	now              func() time.Time
+	nextFullSync     time.Time
+	forceFullSync    bool
+	portalRetry      retryDeadline
 	syncPeriod       time.Duration
 	minSyncPeriod    time.Duration
 	udpIdleTimeout   time.Duration
@@ -219,12 +241,17 @@ func (k *portMapKey) String() string {
 // A value for the portMap
 type portMapValue struct {
 	owner  proxy.ServicePortName
+	info   *ServiceInfo
 	socket interface {
 		Close() error
 	}
 }
 
 var (
+	// Only a conflict on a fixed service binding waits for maintenance.
+	// An internal proxy listener can try another port on its next attempt.
+	errPortInUse = fmt.Errorf("service port in use: %w", syscall.EADDRINUSE)
+
 	// ErrProxyOnLocalhost is returned by NewProxier if the user requests a proxier on
 	// the loopback address. May be checked for by callers of NewProxier to know whether
 	// the caller provided invalid input.
@@ -296,6 +323,8 @@ func createProxier(loadBalancer LoadBalancer, listenIP net.IP, iptables iptables
 		serviceMap:      make(map[proxy.ServicePortName]*ServiceInfo),
 		serviceChanges:  make(map[types.NamespacedName]*serviceChange),
 		desiredServices: make(map[types.NamespacedName]*v1.Service),
+		serviceRetries:  make(map[proxy.ServicePortName]serviceRetry),
+		now:             time.Now,
 		portMap:         make(map[portMapKey]*portMapValue),
 		syncPeriod:      syncPeriod,
 		minSyncPeriod:   minSyncPeriod,
@@ -388,7 +417,7 @@ func (proxier *Proxier) shutdown() {
 	defer proxier.mu.Unlock()
 
 	for serviceName, info := range proxier.serviceMap {
-		proxier.stopProxy(serviceName, info)
+		proxier.cleanupPortalAndProxy(serviceName, info, true)
 	}
 	proxier.cleanupStaleStickySessions()
 	close(proxier.stopChan)
@@ -400,6 +429,9 @@ func (proxier *Proxier) isInitialized() bool {
 
 // Sync is called to synchronize the proxier state to iptables as soon as possible.
 func (proxier *Proxier) Sync() {
+	proxier.mu.Lock()
+	proxier.forceFullSync = true
+	proxier.mu.Unlock()
 	proxier.syncRunner.Run()
 }
 
@@ -415,45 +447,122 @@ func (proxier *Proxier) syncProxyRules() {
 		return
 	}
 
-	if err := iptablesInit(proxier.iptables); err != nil {
-		klog.ErrorS(err, "Failed to ensure iptables")
-		proxier.scheduleSyncRetry()
-		return
-	}
-
 	proxier.mu.Lock()
 	defer proxier.mu.Unlock()
 
-	// Remove portals whose exact Service incarnation has disappeared before
-	// opening portals for new Services. Kubernetes may immediately reuse a
-	// deleted ClusterIP; leaving the stale iptables rule first in the chain
-	// would redirect the new Service to the old proxy socket.
-	proxier.cleanupOrphanedServices()
-	// Remove shadowing kernel rules before opening or acknowledging new routes.
-	// Keep the pending change set intact if observation or cleanup fails.
-	if err := proxier.cleanupOrphanedRules(); err != nil {
-		klog.ErrorS(err, "Failed to reconcile userspace portal rules")
-		proxier.scheduleSyncRetry()
+	now := proxier.now()
+	if now.Before(proxier.portalRetry.at) {
+		proxier.syncRunner.RetryAfter(proxier.portalRetry.at.Sub(now))
 		return
 	}
+	periodic := !now.Before(proxier.nextFullSync)
+	full := periodic || proxier.forceFullSync
+	proxier.serviceChangesLock.Lock()
+	changed := len(proxier.serviceChanges) != 0
+	proxier.serviceChangesLock.Unlock()
 
+	// An earlier Run resets the runner timer. Always re-arm the earliest
+	// absolute deadline, including when the queued work was superseded.
+	if !full && !changed && proxier.portalRetry.at.IsZero() {
+		if next := proxier.nextSync(); now.Before(next) {
+			proxier.syncRunner.RetryAfter(next.Sub(now))
+			return
+		}
+	}
+
+	if err := iptablesInit(proxier.iptables); err != nil {
+		proxier.retryPortals(err)
+		return
+	}
 	proxier.serviceChangesLock.Lock()
 	changes := proxier.serviceChanges
 	proxier.serviceChanges = make(map[types.NamespacedName]*serviceChange)
 	proxier.serviceChangesLock.Unlock()
 
-	klog.V(4).InfoS("userspace proxy: processing service events", "count", len(changes))
-	for _, entry := range orderedServiceChanges(changes) {
-		existingPorts := proxier.currentServicePortNames(entry.change.current)
-		proxier.unmergeService(entry.change.previous, existingPorts)
-		proxier.mergeService(entry.change.current, existingPorts)
-	}
+	// Release all superseded bindings before any port is reclaimed. Check the
+	// resulting rules, including failed removals, before publishing a new route.
+	entries := orderedServiceChanges(changes)
 	proxier.cleanupOrphanedServices()
+	for _, entry := range entries {
+		proxier.unmergeService(entry.change.previous, entry.change.current)
+	}
+	if err := proxier.cleanupOrphanedRules(); err != nil {
+		// Keep the previous ports too: a delete during backoff must still
+		// release unchanged bindings. Never overwrite a newer event.
+		proxier.serviceChangesLock.Lock()
+		for name, change := range changes {
+			if change.current != nil && proxier.serviceChanges[name] == nil {
+				proxier.serviceChanges[name] = change
+			}
+		}
+		proxier.serviceChangesLock.Unlock()
+		proxier.retryPortals(err)
+		return
+	}
+	proxier.portalRetry = retryDeadline{}
+	if full || len(changes) != 0 {
+		proxier.localAddrs = utilproxy.GetLocalAddrSet()
+	}
+	if periodic {
+		proxier.nextFullSync = now.Add(proxier.syncPeriod)
+	}
+	if full {
+		proxier.forceFullSync = false
+		proxier.ensurePortals()
+		proxier.cleanupStaleStickySessions()
+	}
+	for _, entry := range entries {
+		service := entry.change.current
+		proxier.mergeService(service, proxier.currentServicePortNames(service))
+	}
+	for name, retry := range proxier.serviceRetries {
+		if retry.at.After(now) || changes[name.NamespacedName] != nil {
+			continue
+		}
+		service, queued := proxier.desiredService(name.NamespacedName)
+		if queued {
+			continue // A newer change must unmerge the previous ports first.
+		}
+		if servicePortByName(service, name.Port) == nil || service.UID != retry.uid || !proxier.serviceIncarnationStillExists(name, retry.uid) {
+			delete(proxier.serviceRetries, name)
+			continue
+		}
+		proxier.mergeService(service, sets.NewString(name.Port))
+	}
+	proxier.syncRunner.RetryAfter(proxier.nextSync().Sub(proxier.now()))
+}
 
-	proxier.localAddrs = utilproxy.GetLocalAddrSet()
+func (proxier *Proxier) retryPortals(err error) {
+	klog.ErrorS(err, "Failed to reconcile userspace portal rules")
+	proxier.backoff(&proxier.portalRetry)
+	proxier.syncRunner.RetryAfter(proxier.portalRetry.delay)
+}
 
-	proxier.ensurePortals()
-	proxier.cleanupStaleStickySessions()
+func (proxier *Proxier) nextSync() time.Time {
+	next := proxier.nextFullSync
+	for _, retry := range proxier.serviceRetries {
+		if retry.at.Before(next) {
+			next = retry.at
+		}
+	}
+	for _, info := range proxier.serviceMap {
+		if info.teardownPending && info.teardownRetry.at.Before(next) {
+			next = info.teardownRetry.at
+		}
+	}
+	return next
+}
+
+func (proxier *Proxier) backoff(retry *retryDeadline) {
+	if retry.delay == 0 {
+		retry.delay = proxier.minSyncPeriod
+	} else {
+		retry.delay *= 2
+	}
+	if retry.delay <= 0 || retry.delay > proxier.syncPeriod {
+		retry.delay = proxier.syncPeriod
+	}
+	retry.at = proxier.now().Add(retry.delay)
 }
 
 // SyncLoop runs periodic work.  This is expected to run as a goroutine or as the main loop of the app.  It does not return.
@@ -484,6 +593,11 @@ func (proxier *Proxier) cleanupStaleStickySessions() {
 
 func (proxier *Proxier) stopProxy(service proxy.ServicePortName, info *ServiceInfo) error {
 	info.setAlive(false)
+	if info.nodePort != 0 {
+		if err := proxier.releaseNodePort(nil, info.nodePort, info); err != nil {
+			return err
+		}
+	}
 	if !info.socketClosed {
 		if err := info.socket.Close(); err != nil && !errors.Is(err, net.ErrClosed) && !isClosedError(err) {
 			return err
@@ -564,42 +678,64 @@ func (proxier *Proxier) SetServiceRemovedHandler(handler ServiceRemovedFunc) {
 	proxier.serviceRemoved = handler
 }
 
-// addServiceOnPortInternal starts listening for a new service, returning the ServiceInfo.
-// Pass proxyPort=0 to allocate a random port. The timeout only applies to UDP
-// connections, for now.
-func (proxier *Proxier) addServiceOnPortInternal(service proxy.ServicePortName, protocol v1.Protocol, proxyPort int, timeout time.Duration) (*ServiceInfo, error) {
-	sock, err := proxier.makeProxySocket(protocol, proxier.listenIP, proxyPort)
+// Hold the NodePort for the entire setup. No listener, rules or proxy port
+// have to be rolled back when another host process already owns it.
+func (proxier *Proxier) startProxy(name proxy.ServicePortName, info *ServiceInfo) error {
+	if info.nodePort != 0 {
+		if err := proxier.claimNodePort(nil, info.nodePort, name, info); err != nil {
+			return err
+		}
+	}
+
+	port, err := proxier.proxyPorts.AllocateNext()
+	if err == nil {
+		err = proxier.listen(name, info, port)
+		if err == nil {
+			return nil
+		}
+		proxier.proxyPorts.Release(port)
+	}
+	if info.nodePort != 0 {
+		if closeErr := proxier.releaseNodePort(nil, info.nodePort, info); closeErr != nil {
+			// Only the NodePort was opened. Keep its owner for teardown without
+			// deleting rules or releasing a proxy port that was never installed.
+			info.teardownPending, info.portalClosed = true, true
+			info.socketClosed, info.proxyPortReleased = true, true
+			proxier.serviceMap[name] = info
+			proxier.backoff(&info.teardownRetry)
+			return fmt.Errorf("%w (releasing NodePort: %v)", err, closeErr)
+		}
+	}
+	return err
+}
+
+// Pass port=0 to allocate a random port.
+func (proxier *Proxier) listen(name proxy.ServicePortName, info *ServiceInfo, port int) error {
+	sock, err := proxier.makeProxySocket(info.protocol, proxier.listenIP, port)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	_, portStr, err := net.SplitHostPort(sock.Addr().String())
 	if err != nil {
 		sock.Close()
-		return nil, err
+		return err
 	}
-	portNum, err := strconv.Atoi(portStr)
+	info.proxyPort, err = strconv.Atoi(portStr)
 	if err != nil {
 		sock.Close()
-		return nil, err
+		return err
 	}
-	si := &ServiceInfo{
-		Timeout:             timeout,
-		ActiveClients:       newClientCache(),
-		isAliveAtomic:       1,
-		proxyPort:           portNum,
-		protocol:            protocol,
-		socket:              sock,
-		sessionAffinityType: v1.ServiceAffinityNone, // default
-	}
-	proxier.serviceMap[service] = si
-
-	klog.V(2).InfoS("Proxying for service", "service", service, "protocol", protocol, "portNum", portNum)
+	info.socket = sock
+	info.Timeout = proxier.udpIdleTimeout
+	info.ActiveClients = newClientCache()
+	info.setAlive(true)
+	proxier.serviceMap[name] = info
+	klog.V(2).InfoS("Proxying for service", "service", name, "protocol", info.protocol, "portNum", info.proxyPort)
 	go func() {
 		defer runtime.HandleCrash()
-		sock.ProxyLoop(service, si, proxier.loadBalancer)
+		sock.ProxyLoop(name, info, proxier.loadBalancer)
 	}()
-
-	return si, nil
+	return nil
 }
 
 func (proxier *Proxier) cleanupPortalAndProxy(serviceName proxy.ServicePortName, info *ServiceInfo, removeLoadBalancer bool) error {
@@ -608,11 +744,13 @@ func (proxier *Proxier) cleanupPortalAndProxy(serviceName proxy.ServicePortName,
 	info.removeLoadBalancer = info.removeLoadBalancer || removeLoadBalancer
 	if !info.portalClosed {
 		if err := proxier.closePortal(serviceName, info); err != nil {
+			proxier.backoff(&info.teardownRetry)
 			return fmt.Errorf("failed to close portal for %q: %w", serviceName, err)
 		}
 		info.portalClosed = true
 	}
 	if err := proxier.stopProxy(serviceName, info); err != nil {
+		proxier.backoff(&info.teardownRetry)
 		return fmt.Errorf("failed to stop service %q: %w", serviceName, err)
 	}
 	if info.removeLoadBalancer {
@@ -716,10 +854,12 @@ func (proxier *Proxier) cleanupOrphanedServices() {
 	staleUDPServices := sets.NewString()
 	for serviceName, info := range proxier.serviceMap {
 		if info.teardownPending {
+			if !info.teardownRetry.at.IsZero() && proxier.now().Before(info.teardownRetry.at) {
+				continue
+			}
 			removeLoadBalancer := info.removeLoadBalancer || !proxier.desiredServicePortExists(serviceName)
 			if err := proxier.cleanupPortalAndProxy(serviceName, info, removeLoadBalancer); err != nil {
 				klog.ErrorS(err, "Failed to retry portal and proxy teardown", "servicePortName", serviceName)
-				proxier.scheduleSyncRetry()
 				continue
 			}
 			info.setFinished()
@@ -737,7 +877,6 @@ func (proxier *Proxier) cleanupOrphanedServices() {
 
 		if err := proxier.cleanupPortalAndProxy(serviceName, info, true); err != nil {
 			klog.ErrorS(err, "Failed to cleanup orphaned service")
-			proxier.scheduleSyncRetry()
 			continue
 		}
 		info.setFinished()
@@ -751,10 +890,7 @@ func (proxier *Proxier) cleanupOrphanedServices() {
 }
 
 func (proxier *Proxier) mergeService(service *v1.Service, existingPorts sets.String) sets.String {
-	if service == nil {
-		return nil
-	}
-	if utilproxy.ShouldSkipService(service) {
+	if service == nil || utilproxy.ShouldSkipService(service) {
 		return nil
 	}
 	if existingPorts == nil {
@@ -768,94 +904,135 @@ func (proxier *Proxier) mergeService(service *v1.Service, existingPorts sets.Str
 			continue
 		}
 		serviceName := proxy.ServicePortName{NamespacedName: svcName, Port: servicePort.Name}
-		info, exists := proxier.serviceMap[serviceName]
-		// TODO: check health of the socket? What if ProxyLoop exited?
-		if exists && sameConfig(info, service, servicePort, managed) {
-			// Nothing changed.
-			continue
-		}
-		if exists {
-			klog.V(4).InfoS("Something changed for service: stopping it", "serviceName", serviceName)
-			if err := proxier.cleanupPortalAndProxy(serviceName, info, false); err != nil {
-				klog.ErrorS(err, "Failed to cleanup portal and proxy")
-				proxier.scheduleServiceRetry(service)
-				continue
+		retry := proxier.serviceRetries[serviceName]
+		if retry.uid != service.UID || retry.port != servicePort.Port ||
+			retry.nodePort != servicePort.NodePort || retry.protocol != servicePort.Protocol {
+			retry = serviceRetry{
+				uid: service.UID, port: servicePort.Port,
+				nodePort: servicePort.NodePort, protocol: servicePort.Protocol,
 			}
-			info.setFinished()
-		}
-		proxyPort, err := proxier.proxyPorts.AllocateNext()
-		if err != nil {
-			klog.ErrorS(err, "Failed to allocate proxy port", "serviceName", serviceName)
-			proxier.scheduleServiceRetry(service)
+		} else if proxier.now().Before(retry.at) {
 			continue
 		}
-
-		serviceIP := netutils.ParseIPSloppy(service.Spec.ClusterIP)
-		klog.V(1).InfoS("Adding new service", "serviceName", serviceName, "addr", net.JoinHostPort(serviceIP.String(), strconv.Itoa(int(servicePort.Port))), "protocol", servicePort.Protocol)
-		info, err = proxier.addServiceOnPortInternal(serviceName, servicePort.Protocol, proxyPort, proxier.udpIdleTimeout)
-		if err != nil {
-			klog.ErrorS(err, "Failed to start proxy", "serviceName", serviceName)
-			proxier.proxyPorts.Release(proxyPort)
-			proxier.scheduleServiceRetry(service)
+		if old := proxier.serviceMap[serviceName]; old != nil && old.teardownPending {
+			// The replacement can start as soon as this teardown completes.
+			retry.at = old.teardownRetry.at
+			proxier.serviceRetries[serviceName] = retry
 			continue
 		}
-		info.portal.ip = serviceIP
-		info.portal.port = int(servicePort.Port)
-		info.externalIPs = service.Spec.ExternalIPs
-		// Deep-copy in case the service instance changes
-		info.loadBalancerStatus = *service.Status.LoadBalancer.DeepCopy()
-		info.nodePort = int(servicePort.NodePort)
-		info.serviceUID = service.UID
-		info.managed = managed
-		info.sessionAffinityType = service.Spec.SessionAffinity
-		// Kube-apiserver side guarantees SessionAffinityConfig won't be nil when session affinity type is ClientIP
-		if service.Spec.SessionAffinity == v1.ServiceAffinityClientIP {
-			info.stickyMaxAgeSeconds = int(*service.Spec.SessionAffinityConfig.ClientIP.TimeoutSeconds)
-		}
-
-		klog.V(4).InfoS("Record serviceInfo", "serviceInfo", info)
-		proxier.notifyServicePending(serviceName, info)
-
-		if err := proxier.openPortal(serviceName, info); err != nil {
-			klog.ErrorS(err, "Failed to open portal", "serviceName", serviceName)
-			_ = proxier.cleanupPortalAndProxy(serviceName, info, false)
-			proxier.scheduleServiceRetry(service)
+		err := proxier.setupServicePort(serviceName, service, servicePort, managed)
+		if err == nil {
+			delete(proxier.serviceRetries, serviceName)
 			continue
 		}
-		if err := proxier.loadBalancer.NewService(serviceName, info.sessionAffinityType, info.stickyMaxAgeSeconds); err != nil {
-			klog.ErrorS(err, "Failed to register service with load balancer", "serviceName", serviceName)
-			_ = proxier.cleanupPortalAndProxy(serviceName, info, false)
-			proxier.scheduleServiceRetry(service)
-			continue
+		if errors.Is(err, errPortInUse) {
+			retry.delay = 0
+			// A busy port waits for maintenance unless we observe its release.
+			retry.at = proxier.nextFullSync
+		} else {
+			proxier.backoff(&retry.retryDeadline)
 		}
-
-		info.setStarted()
-		proxier.notifyServiceApplied(serviceName, info, true)
+		proxier.serviceRetries[serviceName] = retry
+		klog.ErrorS(err, "Failed to set up service port", "servicePortName", serviceName, "retryAt", retry.at)
 	}
-
 	return existingPorts
 }
 
-func (proxier *Proxier) unmergeService(service *v1.Service, existingPorts sets.String) {
-	if service == nil {
-		return
+func (proxier *Proxier) setupServicePort(name proxy.ServicePortName, service *v1.Service, port *v1.ServicePort, managed bool) error {
+	if old := proxier.serviceMap[name]; old != nil {
+		if sameConfig(old, service, port, managed) {
+			return nil
+		}
+		if err := proxier.cleanupPortalAndProxy(name, old, false); err != nil {
+			return err
+		}
+		old.setFinished()
 	}
 
-	if utilproxy.ShouldSkipService(service) {
+	info := &ServiceInfo{
+		portal:              portal{ip: netutils.ParseIPSloppy(service.Spec.ClusterIP), port: int(port.Port)},
+		protocol:            port.Protocol,
+		nodePort:            int(port.NodePort),
+		serviceUID:          service.UID,
+		managed:             managed,
+		externalIPs:         service.Spec.ExternalIPs,
+		loadBalancerStatus:  *service.Status.LoadBalancer.DeepCopy(),
+		sessionAffinityType: service.Spec.SessionAffinity,
+	}
+	if info.sessionAffinityType == v1.ServiceAffinityClientIP {
+		info.stickyMaxAgeSeconds = int(*service.Spec.SessionAffinityConfig.ClientIP.TimeoutSeconds)
+	}
+	if err := proxier.startProxy(name, info); err != nil {
+		return err
+	}
+	proxier.notifyServicePending(name, info)
+	err := proxier.openPortal(name, info)
+	if err == nil {
+		err = proxier.loadBalancer.NewService(name, info.sessionAffinityType, info.stickyMaxAgeSeconds)
+	}
+	if err == nil && !proxier.bindingStillCurrent(name, info) {
+		// The informer can advance during iptables calls. Never acknowledge
+		// a port that was removed or replaced while we were installing it.
+		return proxier.cleanupPortalAndProxy(name, info, true)
+	}
+	if err != nil {
+		if cleanupErr := proxier.cleanupPortalAndProxy(name, info, false); cleanupErr != nil {
+			klog.ErrorS(cleanupErr, "Failed to roll back service port", "servicePortName", name)
+		}
+		return err
+	}
+	info.setStarted()
+	proxier.notifyServiceApplied(name, info, true)
+	return nil
+}
+
+func (proxier *Proxier) bindingStillCurrent(name proxy.ServicePortName, info *ServiceInfo) bool {
+	if proxier.serviceUIDExists != nil && !proxier.serviceUIDExists(name, info.serviceUID) {
+		return false
+	}
+	// The same UID and port name can acquire a different binding while
+	// iptables is running. Check the latest queued change as well.
+	current, queued := proxier.desiredService(name.NamespacedName)
+	if !queued {
+		return true
+	}
+	port := servicePortByName(current, name.Port)
+	return port != nil && sameConfig(info, current, port, proxier.managedService != nil && proxier.managedService(current))
+}
+
+func servicePortByName(service *v1.Service, name string) *v1.ServicePort {
+	if service == nil || utilproxy.ShouldSkipService(service) {
+		return nil
+	}
+	for i := range service.Spec.Ports {
+		if service.Spec.Ports[i].Name == name {
+			return &service.Spec.Ports[i]
+		}
+	}
+	return nil
+}
+
+func (proxier *Proxier) unmergeService(service, current *v1.Service) {
+	if service == nil || utilproxy.ShouldSkipService(service) {
 		return
 	}
 	staleUDPServices := sets.NewString()
+	managed := current != nil && proxier.managedService != nil && proxier.managedService(current)
 	svcName := types.NamespacedName{Namespace: service.Namespace, Name: service.Name}
 	for i := range service.Spec.Ports {
 		servicePort := &service.Spec.Ports[i]
-		if existingPorts.Has(servicePort.Name) {
+		serviceName := proxy.ServicePortName{NamespacedName: svcName, Port: servicePort.Name}
+		info := proxier.serviceMap[serviceName]
+		port := servicePortByName(current, servicePort.Name)
+		if port != nil && (info == nil || info.teardownPending || sameConfig(info, current, port, managed)) {
 			continue
 		}
-		serviceName := proxy.ServicePortName{NamespacedName: svcName, Port: servicePort.Name}
 
+		if retry, ok := proxier.serviceRetries[serviceName]; ok && retry.uid == service.UID {
+			delete(proxier.serviceRetries, serviceName)
+		}
 		klog.V(1).InfoS("Stopping service", "serviceName", serviceName)
-		info, exists := proxier.serviceMap[serviceName]
-		if !exists {
+		if info == nil {
 			// Setup or replacement teardown may already have removed the proxy
 			// socket. Clear independently learned endpoint state only if a newer
 			// desired Service has not already reclaimed the same named port.
@@ -863,13 +1040,16 @@ func (proxier *Proxier) unmergeService(service *v1.Service, existingPorts sets.S
 			continue
 		}
 
-		if proxier.serviceMap[serviceName].protocol == v1.ProtocolUDP {
-			staleUDPServices.Insert(proxier.serviceMap[serviceName].portal.ip.String())
+		if info.teardownPending {
+			info.removeLoadBalancer = true
+			continue
+		}
+		if port == nil && info.protocol == v1.ProtocolUDP {
+			staleUDPServices.Insert(info.portal.ip.String())
 		}
 
-		if err := proxier.cleanupPortalAndProxy(serviceName, info, true); err != nil {
+		if err := proxier.cleanupPortalAndProxy(serviceName, info, port == nil); err != nil {
 			klog.ErrorS(err, "Clean up portal and proxy")
-			proxier.scheduleSyncRetry()
 			continue
 		}
 		info.setFinished()
@@ -893,8 +1073,17 @@ func (proxier *Proxier) serviceChange(previous, current *v1.Service, detail stri
 	proxier.serviceChangesLock.Lock()
 	defer proxier.serviceChangesLock.Unlock()
 	if current == nil {
+		if desired := proxier.desiredServices[svcName]; desired != nil && desired.UID != previous.UID {
+			return // Late tombstone for a replaced Service.
+		}
 		delete(proxier.desiredServices, svcName)
 	} else {
+		if previous == nil {
+			previous = proxier.desiredServices[svcName]
+		}
+		if reflect.DeepEqual(previous, current) {
+			return // Unchanged relist. Keep any pending work.
+		}
 		proxier.desiredServices[svcName] = current.DeepCopy()
 	}
 
@@ -911,8 +1100,9 @@ func (proxier *Proxier) serviceChange(previous, current *v1.Service, detail stri
 	// Always use the most current service (or nil) as change.current
 	change.current = current
 
-	if reflect.DeepEqual(change.previous, change.current) {
-		// collapsed change had no effect
+	// Only a never-applied add followed by a delete can disappear. An
+	// update that reverts to the old binding may follow a partial teardown.
+	if change.previous == nil && change.current == nil {
 		delete(proxier.serviceChanges, svcName)
 	} else if proxier.isInitialized() {
 		// change will have an effect, ask the proxy to sync
@@ -920,30 +1110,10 @@ func (proxier *Proxier) serviceChange(previous, current *v1.Service, detail stri
 	}
 }
 
-// scheduleServiceRetry merges only the latest desired Service incarnation back
-// into the normal change set. The existing bounded-frequency sync runner owns
-// coalescing and rate limiting; no second timer state machine is needed.
-func (proxier *Proxier) scheduleServiceRetry(service *v1.Service) {
-	if service == nil || proxier.syncRunner == nil {
-		return
-	}
-	name := types.NamespacedName{Namespace: service.Namespace, Name: service.Name}
+func (proxier *Proxier) desiredService(name types.NamespacedName) (*v1.Service, bool) {
 	proxier.serviceChangesLock.Lock()
-	desired := proxier.desiredServices[name]
-	if desired == nil || desired.UID != service.UID {
-		proxier.serviceChangesLock.Unlock()
-		return
-	}
-	change := proxier.serviceChanges[name]
-	if change == nil {
-		// Preserve a previous object so a delete arriving before this retry is
-		// processed cannot collapse nil -> nil and lose final teardown.
-		change = &serviceChange{previous: desired.DeepCopy()}
-		proxier.serviceChanges[name] = change
-	}
-	change.current = desired.DeepCopy()
-	proxier.serviceChangesLock.Unlock()
-	proxier.syncRunner.Run()
+	defer proxier.serviceChangesLock.Unlock()
+	return proxier.desiredServices[name], proxier.serviceChanges[name] != nil
 }
 
 func (proxier *Proxier) desiredServicePortExists(serviceName proxy.ServicePortName) bool {
@@ -954,7 +1124,7 @@ func (proxier *Proxier) desiredServicePortExists(serviceName proxy.ServicePortNa
 
 func (proxier *Proxier) desiredServicePortExistsLocked(serviceName proxy.ServicePortName) bool {
 	desired := proxier.desiredServices[serviceName.NamespacedName]
-	return servicePortNames(desired).Has(serviceName.Port)
+	return servicePortByName(desired, serviceName.Port) != nil
 }
 
 // deleteLoadBalancerServiceIfUndesired serializes the final delete with
@@ -968,12 +1138,6 @@ func (proxier *Proxier) deleteLoadBalancerServiceIfUndesired(serviceName proxy.S
 		return
 	}
 	proxier.loadBalancer.DeleteService(serviceName)
-}
-
-func (proxier *Proxier) scheduleSyncRetry() {
-	if proxier.syncRunner != nil {
-		proxier.syncRunner.Run()
-	}
 }
 
 // OnServiceAdd is called whenever creation of new service object
@@ -1002,14 +1166,9 @@ func (proxier *Proxier) OnServiceSynced() {
 	// Mark services as initialized and (if endpoints are already
 	// initialized) the entire proxy as initialized
 	atomic.StoreInt32(&proxier.servicesSynced, 1)
-	if atomic.LoadInt32(&proxier.endpointsSynced) > 0 {
-		atomic.StoreInt32(&proxier.initialized, 1)
+	if atomic.LoadInt32(&proxier.endpointsSynced) > 0 && atomic.CompareAndSwapInt32(&proxier.initialized, 0, 1) {
+		proxier.syncRunner.Run()
 	}
-
-	// Must sync from a goroutine to avoid blocking the
-	// service event handler on startup with large numbers
-	// of initial objects
-	go proxier.syncProxyRules()
 }
 
 // OnEndpointsAdd is called whenever creation of new endpoints object
@@ -1039,14 +1198,9 @@ func (proxier *Proxier) OnEndpointsSynced() {
 	// Mark endpoints as initialized and (if services are already
 	// initialized) the entire proxy as initialized
 	atomic.StoreInt32(&proxier.endpointsSynced, 1)
-	if atomic.LoadInt32(&proxier.servicesSynced) > 0 {
-		atomic.StoreInt32(&proxier.initialized, 1)
+	if atomic.LoadInt32(&proxier.servicesSynced) > 0 && atomic.CompareAndSwapInt32(&proxier.initialized, 0, 1) {
+		proxier.syncRunner.Run()
 	}
-
-	// Must sync from a goroutine to avoid blocking the
-	// service event handler on startup with large numbers
-	// of initial objects
-	go proxier.syncProxyRules()
 }
 
 func sameConfig(info *ServiceInfo, service *v1.Service, port *v1.ServicePort, managed bool) bool {
@@ -1105,19 +1259,19 @@ func ipsEqual(lhs, rhs []string) bool {
 }
 
 func (proxier *Proxier) openPortal(service proxy.ServicePortName, info *ServiceInfo) error {
-	err := proxier.openOnePortal(info.portal, info.protocol, proxier.listenIP, info.proxyPort, service)
+	err := proxier.openOnePortal(info.portal, service, info)
 	if err != nil {
 		return err
 	}
 	for _, publicIP := range info.externalIPs {
-		err = proxier.openOnePortal(portal{netutils.ParseIPSloppy(publicIP), info.portal.port, true}, info.protocol, proxier.listenIP, info.proxyPort, service)
+		err = proxier.openOnePortal(portal{netutils.ParseIPSloppy(publicIP), info.portal.port, true}, service, info)
 		if err != nil {
 			return err
 		}
 	}
 	for _, ingress := range info.loadBalancerStatus.Ingress {
 		if ingress.IP != "" {
-			err = proxier.openOnePortal(portal{netutils.ParseIPSloppy(ingress.IP), info.portal.port, false}, info.protocol, proxier.listenIP, info.proxyPort, service)
+			err = proxier.openOnePortal(portal{netutils.ParseIPSloppy(ingress.IP), info.portal.port, false}, service, info)
 			if err != nil {
 				return err
 			}
@@ -1132,9 +1286,10 @@ func (proxier *Proxier) openPortal(service proxy.ServicePortName, info *ServiceI
 	return nil
 }
 
-func (proxier *Proxier) openOnePortal(portal portal, protocol v1.Protocol, proxyIP net.IP, proxyPort int, name proxy.ServicePortName) error {
+func (proxier *Proxier) openOnePortal(portal portal, name proxy.ServicePortName, info *ServiceInfo) error {
+	protocol, proxyIP, proxyPort := info.protocol, proxier.listenIP, info.proxyPort
 	if proxier.localAddrs.Has(portal.ip) {
-		err := proxier.claimNodePort(portal.ip, portal.port, protocol, name)
+		err := proxier.claimNodePort(portal.ip, portal.port, name, info)
 		if err != nil {
 			return err
 		}
@@ -1189,13 +1344,11 @@ func (proxier *Proxier) openOnePortal(portal portal, protocol v1.Protocol, proxy
 
 // Marks a port as being owned by a particular service, or returns error if already claimed.
 // Idempotent: reclaiming with the same owner is not an error
-func (proxier *Proxier) claimNodePort(ip net.IP, port int, protocol v1.Protocol, owner proxy.ServicePortName) error {
+func (proxier *Proxier) claimNodePort(ip net.IP, port int, owner proxy.ServicePortName, info *ServiceInfo) error {
 	proxier.portMapMutex.Lock()
 	defer proxier.portMapMutex.Unlock()
 
-	// TODO: We could pre-populate some reserved ports into portMap and/or blacklist some well-known ports
-
-	key := portMapKey{ip: ip.String(), port: port, protocol: protocol}
+	key := portMapKey{ip: ip.String(), port: port, protocol: info.protocol}
 	existing, found := proxier.portMap[key]
 	if !found {
 		// Hold the actual port open, even though we use iptables to redirect
@@ -1205,57 +1358,50 @@ func (proxier *Proxier) claimNodePort(ip net.IP, port int, protocol v1.Protocol,
 		// it.  Tools like 'ss' and 'netstat' do not show sockets that are
 		// bind()ed but not listen()ed, and at least the default debian netcat
 		// has no way to avoid about 10 seconds of retries.
-		socket, err := proxier.makeProxySocket(protocol, ip, port)
+		socket, err := proxier.makeProxySocket(info.protocol, ip, port)
 		if err != nil {
-			return fmt.Errorf("can't open node port for %s: %v", key.String(), err)
+			if errors.Is(err, syscall.EADDRINUSE) {
+				return fmt.Errorf("%s: %w", key.String(), errPortInUse)
+			}
+			return fmt.Errorf("can't open node port for %s: %w", key.String(), err)
 		}
-		proxier.portMap[key] = &portMapValue{owner: owner, socket: socket}
+		proxier.portMap[key] = &portMapValue{owner: owner, info: info, socket: socket}
 		klog.V(2).InfoS("Claimed local port", "port", key.String())
 		return nil
 	}
-	if existing.owner == owner {
+	if existing.info == info {
 		// We are idempotent
 		return nil
 	}
-	return fmt.Errorf("Port conflict detected on port %s.  %v vs %v", key.String(), owner, existing)
+	return fmt.Errorf("port %s held by %s: %w", key.String(), existing.owner, errPortInUse)
 }
 
-// Release a claim on a port. A teardown can be retried after the port has
-// already been transferred to another Service. In that case the old owner has
-// nothing left to release; the replacement's claim and socket must be kept.
-// Tolerates release on an unclaimed port for the same reason.
-func (proxier *Proxier) releaseNodePort(ip net.IP, port int, protocol v1.Protocol, owner proxy.ServicePortName) error {
+// The exact proxy instance owns the socket, even across same-name replacements.
+func (proxier *Proxier) releaseNodePort(ip net.IP, port int, info *ServiceInfo) error {
 	proxier.portMapMutex.Lock()
 	defer proxier.portMapMutex.Unlock()
 
-	key := portMapKey{ip: ip.String(), port: port, protocol: protocol}
-	existing, found := proxier.portMap[key]
-	if !found {
-		// We tolerate this, it happens if we are cleaning up a failed allocation
-		klog.InfoS("Ignoring release on unowned port", "port", key)
-		return nil
+	key := portMapKey{ip: ip.String(), port: port, protocol: info.protocol}
+	if existing := proxier.portMap[key]; existing != nil && existing.info == info {
+		if err := existing.socket.Close(); err != nil && !errors.Is(err, net.ErrClosed) && !isClosedError(err) {
+			return err
+		}
+		delete(proxier.portMap, key)
+		if ip == nil {
+			// Unlike an external bind conflict, a local release is observable.
+			// Retry matching waiters after the new bindings in this batch.
+			for name, retry := range proxier.serviceRetries {
+				if retry.delay == 0 && int(retry.nodePort) == port && retry.protocol == info.protocol {
+					retry.at = time.Time{}
+					proxier.serviceRetries[name] = retry
+				}
+			}
+		}
 	}
-	if existing.owner != owner {
-		klog.V(2).InfoS("Skipping release of NodePort now owned by another service",
-			"port", key,
-			"staleOwner", owner,
-			"currentOwner", existing.owner)
-		return nil
-	}
-	delete(proxier.portMap, key)
-	existing.socket.Close()
 	return nil
 }
 
 func (proxier *Proxier) openNodePort(nodePort int, protocol v1.Protocol, proxyIP net.IP, proxyPort int, name proxy.ServicePortName) error {
-	// TODO: Do we want to allow containers to access public services?  Probably yes.
-	// TODO: We could refactor this to be the same code as portal, but with IP == nil
-
-	err := proxier.claimNodePort(nil, nodePort, protocol, name)
-	if err != nil {
-		return err
-	}
-
 	// Handle traffic from containers.
 	args := proxier.iptablesContainerPortalArgs(nil, false, false, nodePort, protocol, proxyIP, proxyPort, name)
 	existed, err := proxier.iptables.EnsureRule(iptables.Append, iptables.TableNAT, iptablesContainerNodePortChain, args...)
@@ -1293,13 +1439,13 @@ func (proxier *Proxier) openNodePort(nodePort int, protocol v1.Protocol, proxyIP
 
 func (proxier *Proxier) closePortal(service proxy.ServicePortName, info *ServiceInfo) error {
 	// Collect errors and report them all at the end.
-	el := proxier.closeOnePortal(info.portal, info.protocol, proxier.listenIP, info.proxyPort, service)
+	el := proxier.closeOnePortal(info.portal, service, info)
 	for _, publicIP := range info.externalIPs {
-		el = append(el, proxier.closeOnePortal(portal{netutils.ParseIPSloppy(publicIP), info.portal.port, true}, info.protocol, proxier.listenIP, info.proxyPort, service)...)
+		el = append(el, proxier.closeOnePortal(portal{netutils.ParseIPSloppy(publicIP), info.portal.port, true}, service, info)...)
 	}
 	for _, ingress := range info.loadBalancerStatus.Ingress {
 		if ingress.IP != "" {
-			el = append(el, proxier.closeOnePortal(portal{netutils.ParseIPSloppy(ingress.IP), info.portal.port, false}, info.protocol, proxier.listenIP, info.proxyPort, service)...)
+			el = append(el, proxier.closeOnePortal(portal{netutils.ParseIPSloppy(ingress.IP), info.portal.port, false}, service, info)...)
 		}
 	}
 	if info.nodePort != 0 {
@@ -1313,12 +1459,11 @@ func (proxier *Proxier) closePortal(service proxy.ServicePortName, info *Service
 	return utilerrors.NewAggregate(el)
 }
 
-func (proxier *Proxier) closeOnePortal(portal portal, protocol v1.Protocol, proxyIP net.IP, proxyPort int, name proxy.ServicePortName) []error {
+func (proxier *Proxier) closeOnePortal(portal portal, name proxy.ServicePortName, info *ServiceInfo) []error {
+	protocol, proxyIP, proxyPort := info.protocol, proxier.listenIP, info.proxyPort
 	el := []error{}
-	if proxier.localAddrs.Has(portal.ip) {
-		if err := proxier.releaseNodePort(portal.ip, portal.port, protocol, name); err != nil {
-			el = append(el, err)
-		}
+	if err := proxier.releaseNodePort(portal.ip, portal.port, info); err != nil {
+		el = append(el, err)
 	}
 
 	// Handle traffic from containers.
@@ -1374,10 +1519,6 @@ func (proxier *Proxier) closeNodePort(nodePort int, protocol v1.Protocol, proxyI
 	args = proxier.iptablesNonLocalNodePortArgs(nodePort, protocol, proxyIP, proxyPort, name)
 	if err := proxier.iptables.DeleteRule(iptables.TableFilter, iptablesNonLocalNodePortChain, args...); err != nil {
 		klog.ErrorS(err, "Failed to delete iptables rule for service", "chain", iptablesNonLocalNodePortChain, "servicePortName", name)
-		el = append(el, err)
-	}
-
-	if err := proxier.releaseNodePort(nil, nodePort, protocol, name); err != nil {
 		el = append(el, err)
 	}
 

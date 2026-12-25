@@ -60,13 +60,19 @@ Kubernetes Service + Endpoints
 
 handler 不执行文件 I/O，数据面不访问 API。PENDING 在安装 portal 前标记精确 Service UID；
 只有 portal 和负载均衡注册成功才进入 APPLIED。REMOVING 先关闭路由，精确 portal/socket 清除后进入 REMOVED。
-最终删除清理旧 endpoint 状态，同端口替换保留共享 endpoint 缓存。安装/拆除失败继续进入既有的限频协调循环。
+最终删除清理旧 endpoint 状态，同端口替换保留共享 endpoint 缓存。报告 APPLIED 前，代理再次向 informer 缓存
+核对 Service UID 和端口名。若安装期间有新变更入队，同时核对最新绑定。
 
-协调仍读取 NAT 和 filter 两张表。先按表名和 `-A` 后的完整链名筛选，仅对 EdgeMesh 自有的五条链解析参数。
-指向这些链的跳转规则仍归其来源链所有。自有链解析失败时，保留待处理变更并重试。
-协调按当前 portal 删除内存里已经没有的孤儿规则、
-复用名称/NodePort 下指向旧代理端口的规则。先完成基础链与孤儿规则协调，再消费新 Service 变更和报告 APPLIED；
-初始化、读取或清理失败时保留待处理变更，由原协调循环重试。保留活跃规则和新对象端口占用，不清空主机规则或其他组件的链。
+安装和拆除各自按端口退避。按默认同步间隔，临时故障后依次等待 1、2、4、8、16 秒，此后每 30 秒重试。
+配置不变的重新同步保留重试时间。UID 或端口绑定变化时，旧绑定关闭后即可应用新配置。
+删除 Service 会取消创建重试，尚未完成的拆除继续清理。外部进程占用的 NodePort 在周期维护时复查。
+agent 自己释放端口时，先处理同批新绑定，再重试等待该端口和协议的 Service。
+
+启动、显式同步和周期维护会复核所有活跃 portal 并维护会话。局部重试和变更保留原定的周期维护时间。
+有任务的协调轮次先检查基础链，拆除本批删除或变更的旧绑定，再核对 NAT 和 filter 表，清理残留后才安装新路由。
+先按表名和 `-A` 后的完整链名筛选，仅对 EdgeMesh 自有的五条链解析参数。指向这些链的跳转规则仍归其来源链所有。
+清理范围包括内存中已不存在的孤儿规则、复用名称或 NodePort 时仍指向旧代理端口的规则。
+初始化、读取、解析或清理失败时，新路由等待检查通过，重试保留最新变更。活跃规则、新对象端口和其他组件的链不受影响。
 
 TCP 接收与连接建立分开，每个 listener 最多同时建立 32 条连接；已建立连接不占该额度。
 原有 endpoint 重试预算用于约束真实 Dial、libp2p stream 建立和握手，接收端同样限制握手与本地拨号。
@@ -182,12 +188,13 @@ DNS 和真实 Service 请求；缓存同步成功不能替代端到端验证。
 ```sh
 go test -mod=vendor ./build/agent/resources
 go test -mod=vendor ./pkg/clients ./pkg/dns ./pkg/meshstate ./pkg/proxy ./pkg/loadbalancer ./pkg/tunnel
-go test -mod=vendor k8s.io/kubernetes/pkg/proxy/userspace
+go test -mod=vendor k8s.io/kubernetes/pkg/proxy/userspace k8s.io/kubernetes/pkg/util/async
 go test -mod=vendor -run '^$' -bench BenchmarkReconcilePortalRules -benchmem k8s.io/kubernetes/pkg/proxy/userspace
 ```
 
 测试使用假 API/iptables、本地 socket 和内存 stream，覆盖失联与删除、APPLIED 路由重新 LIST、旧 UID、
-内核孤儿规则、NodePort 复用、建连并发与握手超时。不启动 agent、不修改主机规则，也不替代真实集群验证。
+内核孤儿规则、跨重同步的 NodePort 冲突、冲突期间的本机 TCP 转发、部分安装失败回滚、端口交换与复用、
+拆除退避、限频时定时器到期、建连并发与握手超时。不启动 agent、不修改主机规则，也不替代真实集群验证。
 
 除 Go 测试外，还要验证 agent 镜像：自动选择或手动切换 legacy/nft 后，必须保留对应的
 `iptables-save`、`iptables-restore` 链接，否则内核规则协调失败，待处理 Service 无法激活。

@@ -3,7 +3,6 @@ package userspace
 import (
 	"errors"
 	"net"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -85,79 +84,41 @@ func (allocator *recordingPortAllocator) Release(port int) {
 }
 
 type managedRetryRunner struct {
-	runs int32
-	done chan struct{}
+	runs  int
+	after time.Duration
 }
 
-func (runner *managedRetryRunner) Run() {
-	if atomic.AddInt32(&runner.runs, 1) == 1 {
-		close(runner.done)
-	}
-}
-
-func (*managedRetryRunner) Loop(<-chan struct{}) {}
+func (r *managedRetryRunner) Run()                           { r.runs++ }
+func (r *managedRetryRunner) RetryAfter(delay time.Duration) { r.after = delay }
+func (*managedRetryRunner) Loop(<-chan struct{})             {}
 
 func TestManagedSetupFailureRetriesOnlyCurrentServiceUID(t *testing.T) {
-	service := &v1.Service{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "runtime-a", UID: "service-a"},
-		Spec: v1.ServiceSpec{
-			Type: v1.ServiceTypeClusterIP, ClusterIP: "10.96.0.42",
-			Ports: []v1.ServicePort{{Name: "runtime", Protocol: v1.ProtocolTCP, Port: 8080}},
-		},
-	}
-	name := types.NamespacedName{Namespace: service.Namespace, Name: service.Name}
-	runner := &managedRetryRunner{done: make(chan struct{})}
-	proxier := &Proxier{
-		serviceMap:      make(map[proxy.ServicePortName]*ServiceInfo),
-		serviceChanges:  make(map[types.NamespacedName]*serviceChange),
-		desiredServices: map[types.NamespacedName]*v1.Service{name: service.DeepCopy()},
-		proxyPorts:      &failingManagedPortAllocator{},
-		syncRunner:      runner,
-		minSyncPeriod:   time.Millisecond,
-		stopChan:        make(chan struct{}),
+	p, runner, _ := newRetryProxier(t, newFakeIPTables(), newFakeProxySocket)
+	p.proxyPorts = &failingManagedPortAllocator{}
+	service := testService("default", "runtime-a", "runtime", "10.96.0.42", 8080, 0)
+	service.UID = "service-a"
+	name := serviceKey(service)
+	p.OnServiceAdd(service)
+	p.syncProxyRules()
+	if r := p.serviceRetries[name]; r.uid != service.UID || runner.after != p.minSyncPeriod || len(p.serviceChanges) != 0 {
+		t.Fatalf("missing independent retry after setup failure: %+v, after %v", r, runner.after)
 	}
 
-	proxier.mergeService(service, nil)
-	select {
-	case <-runner.done:
-	case <-time.After(time.Second):
-		t.Fatal("setup failure did not schedule a bounded retry")
-	}
-	proxier.serviceChangesLock.Lock()
-	retry := proxier.serviceChanges[name]
-	proxier.serviceChangesLock.Unlock()
-	if retry == nil || retry.current == nil || retry.current.UID != service.UID {
-		t.Fatalf("retry did not preserve current Service UID: %#v", retry)
-	}
-
-	// A later retry for the old UID must not overwrite a replacement.
-	proxier.serviceChangesLock.Lock()
-	proxier.serviceChanges = make(map[types.NamespacedName]*serviceChange)
 	replacement := service.DeepCopy()
 	replacement.UID = "service-b"
-	proxier.desiredServices[name] = replacement
-	proxier.serviceChangesLock.Unlock()
-	proxier.scheduleServiceRetry(service)
-	time.Sleep(5 * time.Millisecond)
-	proxier.serviceChangesLock.Lock()
-	_, staleQueued := proxier.serviceChanges[name]
-	proxier.serviceChangesLock.Unlock()
-	if staleQueued {
-		t.Fatal("retry resurrected a replaced Service UID")
+	p.OnServiceUpdate(service, replacement)
+	p.syncProxyRules()
+	if r := p.serviceRetries[name]; r.uid != replacement.UID || r.delay != p.minSyncPeriod {
+		t.Fatalf("new UID inherited a stale retry: %+v", r)
 	}
-
-	// If an old retry is already queued, a replacement's retry must supersede
-	// its current payload instead of being suppressed by timer ownership.
-	proxier.serviceChangesLock.Lock()
-	proxier.serviceChanges[name] = &serviceChange{current: service.DeepCopy()}
-	proxier.desiredServices[name] = replacement
-	proxier.serviceChangesLock.Unlock()
-	proxier.scheduleServiceRetry(replacement)
-	proxier.serviceChangesLock.Lock()
-	latest := proxier.serviceChanges[name]
-	proxier.serviceChangesLock.Unlock()
-	if latest == nil || latest.current == nil || latest.current.UID != replacement.UID {
-		t.Fatalf("replacement retry did not supersede stale queued identity: %#v", latest)
+	p.OnServiceDelete(service)
+	if current := p.desiredServices[name.NamespacedName]; current == nil || current.UID != replacement.UID {
+		t.Fatal("late delete removed the current Service")
+	}
+	p.OnServiceDelete(replacement)
+	p.syncProxyRules()
+	if len(p.serviceRetries) != 0 {
+		t.Fatal("deleted Service is still queued for creation")
 	}
 }
 
@@ -271,7 +232,7 @@ func TestTeardownIsIdempotentAndRetriesThroughBoundedSync(t *testing.T) {
 		port:        31001,
 	}
 	allocator := &recordingPortAllocator{}
-	runner := &managedRetryRunner{done: make(chan struct{})}
+	proxier, runner, advance := newRetryProxier(t, newFakeIPTables(), newFakeProxySocket)
 	loadBalancer := NewLoadBalancerRR()
 	if err := loadBalancer.NewService(name, v1.ServiceAffinityNone, 0); err != nil {
 		t.Fatal(err)
@@ -283,12 +244,9 @@ func TestTeardownIsIdempotentAndRetriesThroughBoundedSync(t *testing.T) {
 		managed:       true,
 		serviceUID:    "service-a",
 	}
-	proxier := &Proxier{
-		loadBalancer: loadBalancer,
-		serviceMap:   map[proxy.ServicePortName]*ServiceInfo{name: info},
-		proxyPorts:   allocator,
-		syncRunner:   runner,
-	}
+	proxier.loadBalancer = loadBalancer
+	proxier.serviceMap[name] = info
+	proxier.proxyPorts = allocator
 	if err := proxier.cleanupPortalAndProxy(name, info, true); err == nil {
 		t.Fatal("first injected socket close failure was ignored")
 	}
@@ -296,11 +254,17 @@ func TestTeardownIsIdempotentAndRetriesThroughBoundedSync(t *testing.T) {
 		t.Fatal("failed final teardown did not retain its lifecycle stage")
 	}
 
-	proxier.cleanupOrphanedServices()
-	if atomic.LoadInt32(&runner.runs) != 1 {
+	proxier.syncProxyRules()
+	if runner.after != proxier.minSyncPeriod || runner.runs != 0 {
 		t.Fatal("persistent teardown failure was not delegated to the bounded sync runner")
 	}
-	proxier.cleanupOrphanedServices()
+	advance(runner.after)
+	proxier.syncProxyRules()
+	if socket.closeCalls != 2 || runner.after != 2*proxier.minSyncPeriod {
+		t.Fatal("second close failure did not back off independently")
+	}
+	advance(runner.after)
+	proxier.syncProxyRules()
 	if _, exists := proxier.serviceMap[name]; exists {
 		t.Fatal("successful retry retained the old ServiceInfo")
 	}
@@ -341,7 +305,7 @@ func TestDeletePromotesPendingReplacementToFinalTeardown(t *testing.T) {
 		proxyPortReleased:  true,
 		removeLoadBalancer: false,
 	}
-	runner := &managedRetryRunner{done: make(chan struct{})}
+	runner := &managedRetryRunner{}
 	resourceName := types.NamespacedName{Namespace: service.Namespace, Name: service.Name}
 	proxier := &Proxier{
 		loadBalancer:    loadBalancer,
@@ -350,7 +314,7 @@ func TestDeletePromotesPendingReplacementToFinalTeardown(t *testing.T) {
 		desiredServices: map[types.NamespacedName]*v1.Service{resourceName: service.DeepCopy()},
 		syncRunner:      runner,
 	}
-	proxier.scheduleServiceRetry(service)
+	proxier.serviceRetries = map[proxy.ServicePortName]serviceRetry{name: {uid: service.UID}}
 	proxier.serviceChange(service, nil, "delete during retry")
 	proxier.serviceChangesLock.Lock()
 	change := proxier.serviceChanges[resourceName]

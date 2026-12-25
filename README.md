@@ -27,8 +27,10 @@ updates and deletes. Automatic edge mode still uses MetaServer if neither field 
 bypass KubeEdge metadata-cache defects. There is no automatic source failover or administrative kubeconfig discovery.
 
 The userspace proxy reconciles both in-memory portals and actual rules in its own NAT/filter chains. Stale Service
-incarnations and orphan rules are removed while active routes and replacement NodePorts remain intact. TCP setup is
-bounded and concurrent; dial/handshake failures cannot indefinitely block the listener. Established connections retain
+incarnations and orphan rules are removed while active routes and replacement NodePorts remain intact. An externally occupied
+NodePort waits for periodic maintenance. The agent can reuse a NodePort it releases in the same batch.
+Other ports continue forwarding without extra full rule checks.
+TCP setup is bounded and concurrent. Dial/handshake failures cannot indefinitely block the listener. Established connections retain
 their normal lifetime.
 
 ### RuntimeService Data Path

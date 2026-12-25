@@ -71,16 +71,24 @@ Informer handlers perform no filesystem I/O. Data-plane selection reads an atomi
 `PENDING` marks the Service UID managed before portal creation, even if the projection handler has not run.
 `APPLIED` follows successful portal and load-balancer setup. `REMOVING` closes the route before teardown; `REMOVED`
 follows removal of that incarnation's portal/socket. Final deletion also removes legacy endpoint state, while a
-same-port replacement retains the shared endpoint cache. Failed setup/teardown retries in the existing bounded sync
-loop against the latest desired UID.
+same-port replacement retains the shared endpoint cache. Before reporting success the proxy checks the informer
+for the Service UID and port name, and verifies the binding against any newer queued update.
 
-The loop still reads both NAT and filter tables. It checks the table and the exact source chain after `-A`
+Setup retries and incomplete teardowns have independent deadlines. Transient failures back off for 1, 2, 4, 8, 16
+and then 30 seconds with the default sync intervals. An unchanged relist keeps the deadline. A new UID or port
+binding can proceed once its predecessor has closed. Deleting a Service cancels setup and lets teardown finish.
+An externally occupied NodePort waits for periodic maintenance. When the agent releases a NodePort it can retry
+waiters for the same port and protocol after applying the batch's new bindings.
+
+Startup, explicit sync and periodic maintenance check all active portals and sticky sessions. Local retries and
+updates preserve the next maintenance deadline. Each pass with work checks the foundation chains, releases the
+batch's removed or changed bindings and reconciles the resulting NAT and filter rules before installing new routes.
+It checks the table and the exact source chain after `-A`
 before tokenizing arguments for the five EdgeMesh chains. A jump to a managed chain does not confer ownership.
 A parse error in an owned chain keeps the pending updates for retry. The loop removes
 orphan rules even if the in-memory entry is gone, including old proxy targets under a reused Service name or NodePort.
-Foundation chains and orphan rules are reconciled before consuming new Service changes or reporting APPLIED. Failed
-initialization, observation or cleanup retains the pending changes for the normal retry loop. Active rules, replacement
-port claims and other owners' chains remain untouched. It does not flush the host ruleset.
+If initialization, observation or orphan cleanup fails, new routes wait for a successful check. The retry preserves
+newer informer events. Active rules, replacement port claims and other owners' chains remain untouched.
 
 TCP accepts proceed independently of endpoint setup, with at most 32 setups per listener. Existing endpoint retry
 budgets now bound actual local dialing and remote libp2p stream/handshake operations. The receiving peer also bounds
@@ -230,13 +238,15 @@ Use Go 1.20 on Linux. With Helm 3 on PATH the configuration tests also render de
 ```sh
 go test -mod=vendor ./build/agent/resources
 go test -mod=vendor ./pkg/clients ./pkg/dns ./pkg/meshstate ./pkg/proxy ./pkg/loadbalancer ./pkg/tunnel
-go test -mod=vendor k8s.io/kubernetes/pkg/proxy/userspace
+go test -mod=vendor k8s.io/kubernetes/pkg/proxy/userspace k8s.io/kubernetes/pkg/util/async
 go test -mod=vendor -run '^$' -bench BenchmarkReconcilePortalRules -benchmem k8s.io/kubernetes/pkg/proxy/userspace
 ```
 
 The tests use fake API watches/iptables, local sockets and in-memory streams. They cover API failure versus confirmed
-delete, relist of applied routes, stale UIDs, orphan kernel rules, replacement NodePorts, concurrent setup and handshake
-timeouts. They do not start an agent, alter host rules, or establish Kubernetes/edge-node deployment correctness.
+delete, relist of applied routes, stale UIDs, orphan kernel rules, NodePort conflicts across resync, real loopback TCP
+forwarding during a conflict, partial setup rollback, port swaps, teardown backoff, timer expiry under rate limiting,
+concurrent setup and handshake timeouts.
+They do not start an agent, alter host rules, or establish Kubernetes/edge-node deployment correctness.
 
 Validate agent packaging as well as Go tests: selecting either iptables backend must preserve its matching
 `iptables-save` and `iptables-restore` links. Otherwise kernel reconciliation cannot read rules and pending Service

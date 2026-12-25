@@ -6,13 +6,10 @@ import (
 	"fmt"
 	"net"
 	"strings"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
-	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/kubernetes/pkg/proxy"
 	"k8s.io/kubernetes/pkg/util/iptables"
 )
@@ -125,13 +122,7 @@ func TestOrphanCleanupFailureDoesNotAcknowledgeShadowedNewRoute(t *testing.T) {
 	for _, failure := range []string{"init", "save", "parse", "delete", "filter"} {
 		t.Run(failure, func(t *testing.T) {
 			ipt := &reconcileIPTables{fakeIPTables: newFakeIPTables()}
-			p, err := createProxier(&fakeLoadBalancer{}, net.ParseIP("169.254.20.10"), ipt, nil,
-				net.ParseIP("169.254.20.10"), newPortAllocator(utilnet.PortRange{}),
-				time.Second, time.Second, time.Second, newFakeProxySocket)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer p.shutdown()
+			p, _, advance := newRetryProxier(t, ipt, newFakeProxySocket)
 			service := testService("sample", "redis", "tcp", "10.96.0.12", 6379, 0)
 			service.UID = "new"
 			// A different Service previously owned the same ClusterIP and port.
@@ -148,7 +139,6 @@ func TestOrphanCleanupFailureDoesNotAcknowledgeShadowedNewRoute(t *testing.T) {
 				applied = ready
 			})
 			p.OnServiceAdd(service)
-			atomic.StoreInt32(&p.initialized, 1)
 			p.syncProxyRules()
 			if _, stale := ipt.rules[iptables.TableNAT][iptablesContainerPortalChain][ruleKey(old)]; failure == "filter" && stale {
 				t.Fatal("expected partial cleanup before the filter table failed")
@@ -157,6 +147,7 @@ func TestOrphanCleanupFailureDoesNotAcknowledgeShadowedNewRoute(t *testing.T) {
 				t.Fatal("unreconciled old rule allowed a new route to be acknowledged or its update was lost")
 			}
 			ipt.failure = ""
+			advance(p.minSyncPeriod)
 			p.syncProxyRules()
 			if !applied || len(p.serviceMap) != 1 || len(p.serviceChanges) != 0 {
 				t.Fatal("route did not recover through the original pending update")

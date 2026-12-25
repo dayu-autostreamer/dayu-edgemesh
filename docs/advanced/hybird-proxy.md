@@ -25,6 +25,18 @@ Chain OUTPUT (policy ACCEPT 1317K packets, 79M bytes)
 If there is an error such as `No route to host` when accessing the service, it may be because the startup of edgemesh-agent precedes the startup of kube-proxy, resulting in the chain of `KUBE-PORTALS-CONTAINER` located behind `KUBE-SERVICES`, which cannot be prioritized Because kube-proxy hijacks the service's traffic. This problem can be circumvented by redeploying edgemesh to re-establish the order of the chain.
 :::
 
+## NodePort conflicts
+
+On each node the agent reserves the NodePort before starting the proxy listener or installing rules for that
+Service port. If kube-proxy, another process or another Service already owns it, the agent leaves that binding
+alone. It installs neither the ClusterIP nor the NodePort rules for the affected port on that node. Other ports
+and nodes continue independently. The agent rechecks external conflicts during periodic maintenance
+(every 30 seconds by default). When the agent itself releases a NodePort, it can retry waiters for that port
+and protocol in the same pass, after applying the new Service bindings.
+
+Check the actual listener and forwarding rules before assigning a Service to one proxy. A busy port does not
+prove that another proxy forwards requests. The Service filter below applies on every agent with that filter mode.
+
 ## Service Filter
 
 edgemesh-agent intercepts and forwards all services accessed through Cluster IP by default, but the traffic forwarding process of edgemesh-agent will bring a little performance loss in user mode. Therefore, you may have some services that you don't want to be proxied by edgemesh-agent, we provide a label for service filtering: `service.edgemesh.kubeedge.io/service-proxy-name`.

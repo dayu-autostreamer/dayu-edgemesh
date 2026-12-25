@@ -25,6 +25,17 @@ Chain OUTPUT (policy ACCEPT 1317K packets, 79M bytes)
 如果访问服务出现如 `No route to host` 的错误，可能是因为 edgemesh-agent 的启动先于 kube-proxy 的启动，导致 `KUBE-PORTALS-CONTAINER` 链位于 `KUBE-SERVICES` 后面，进而无法优先于 kube-proxy 劫持服务的流量。可以通过重新部署 edgemesh 来重建链的顺序，以规避这个问题。
 :::
 
+## NodePort 冲突
+
+每个节点的 agent 先申请 NodePort，成功后再启动内部代理并安装该 Service 端口的规则。
+若 kube-proxy、其他进程或另一个 Service 已占用端口，agent 保留原持有者，
+在该节点暂不安装冲突端口对应的 ClusterIP 和 NodePort 规则。其他端口和节点独立工作。
+外部进程占用的端口在周期维护时复查（默认每 30 秒一次）。如果是 agent 自己释放的端口，
+同批新绑定优先，随后在本轮重试等待该端口和协议的 Service。
+
+仅凭端口被占用无法判断实际转发是否正常。指定代理前，请核实监听进程和转发规则。
+下文的 Service 过滤标签会影响所有使用相同过滤模式的 agent。
+
 ## 服务过滤
 
 edgemesh-agent 默认拦截并转发所有通过 Cluster IP 访问的服务，不过 edgemesh-agent 的流量转发过程在用户态中，会带来些许的性能损耗。因此，你可能会有一些服务不想被 edgemesh-agent 代理，我们为服务过滤提供了一个标签: `service.edgemesh.kubeedge.io/service-proxy-name`。

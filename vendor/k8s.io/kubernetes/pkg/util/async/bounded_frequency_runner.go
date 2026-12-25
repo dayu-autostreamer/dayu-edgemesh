@@ -305,7 +305,9 @@ func (bfr *BoundedFrequencyRunner) tryRun() {
 
 	// It's hard to avoid race conditions in the unit tests unless we always reset
 	// the timer here, even when it's unchanged
-	if nextPossible < nextScheduled {
+	// A consumed retry may already be overdue. Resetting it with a negative
+	// duration would spin until the limiter replenishes a token.
+	if nextScheduled <= 0 || nextPossible < nextScheduled {
 		nextScheduled = nextPossible
 	}
 	bfr.timer.Stop()
